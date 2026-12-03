@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 from pathlib import Path
 import requests
@@ -20,6 +21,29 @@ except ImportError:
     from tools import TOOL_REGISTRY
 
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+_LATENCY_LIMIT_RE = re.compile(r"latency_ms\s*(?:<=|<|under|below)\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_F1_LIMIT_RE = re.compile(r"f1_score\s*(?:>=|>|above|at least)\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+
+
+def _extract_thresholds(hits: list[dict], default_latency: float = 50.0, default_f1: float = 0.85) -> tuple[float, float, list[str]]:
+    """Extract numeric benchmark limits and source citations from RAG hits."""
+    latency_limit = default_latency
+    f1_limit = default_f1
+    sources: list[str] = []
+
+    for hit in hits:
+        text = str(hit.get("text", ""))
+        src = str(hit.get("source", "")).strip()
+        if src and src not in sources:
+            sources.append(src)
+        lat_match = _LATENCY_LIMIT_RE.search(text)
+        if lat_match:
+            latency_limit = float(lat_match.group(1))
+        f1_match = _F1_LIMIT_RE.search(text)
+        if f1_match:
+            f1_limit = float(f1_match.group(1))
+
+    return latency_limit, f1_limit, sources
 
 
 def _llm_decide(goal: str, trace: list[dict], precedents: list[dict]) -> dict:
@@ -36,15 +60,18 @@ def _llm_decide(goal: str, trace: list[dict], precedents: list[dict]) -> dict:
                 "content": (
                     "Output ONLY a single raw JSON object starting with '{' and ending with '}'. "
                     "Never write text outside JSON. "
-                    'Schema: {"thought": "...", "tool": "list_dir|read_papers|query_standards|write_report|FINAL_ANSWER", "args": {...}}. '
-                    "Tools: list_dir(directory), read_papers(filepath), query_standards(query_text), write_report(filepath, content), FINAL_ANSWER(). "
-                    "Use relative workspace paths (e.g. 'data', 'out/research_report.md') and keep report under 150 words."
+                    'Schema: {"thought": "...", "tool": "list_dir|read_papers|query_standards|find_pareto_frontier|export_bibtex_summary|write_report|FINAL_ANSWER", "args": {...}}. '
+                    "Tools: list_dir(directory), read_papers(filepath), query_standards(query_text, top_k), "
+                    "find_pareto_frontier(records), export_bibtex_summary(qualified_records, filepath), "
+                    "write_report(filepath, content), FINAL_ANSWER(). "
+                    "Always call query_standards before qualifying papers, ground thresholds and citations in retrieved hits and exact paper_id values, "
+                    "use relative workspace paths (e.g. 'data', 'out/research_report.md'), and keep the report under 150 words."
                 ),
             },
             {"role": "user", "content": json.dumps({"goal": goal, "precedents": precedents, "trace": trace[-5:]})},
         ],
         "temperature": 0.1,
-        "max_tokens": 550,
+        "max_tokens": 700,
         "response_format": {"type": "json_object"},
     }
     if "qwen" in model.lower():
@@ -56,7 +83,7 @@ def _llm_decide(goal: str, trace: list[dict], precedents: list[dict]) -> dict:
             req_body["messages"] = payload["messages"] + [
                 {"role": "user", "content": "Return ONLY a valid JSON object starting with '{'. No prose."}
             ]
-            req_body["max_tokens"] = 700
+            req_body["max_tokens"] = 850
         resp = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -65,7 +92,10 @@ def _llm_decide(goal: str, trace: list[dict], precedents: list[dict]) -> dict:
         )
         if resp.status_code not in (400, 429) or attempt == 3:
             break
-        wait_s = min(float(resp.headers.get("Retry-After", 4 * (attempt + 1))), 25.0) if resp.status_code == 429 else 1.0
+        wait_s = min(
+            float(resp.headers.get("Retry-After", 4 * (attempt + 1))),
+            25.0,
+        ) if resp.status_code == 429 else 1.0
         time.sleep(wait_s)
     resp.raise_for_status()
     raw = resp.json()["choices"][0]["message"]["content"].strip()
@@ -92,17 +122,42 @@ def _mock_decide(step: int, trace: list[dict], precedents: list[dict], papers_re
     paper_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "read_papers" and r["observation"].get("ok")), {})
     records = paper_obs.get("records", [])
     quarantined = paper_obs.get("quarantined", [])
-    if step <= (2 if warm else 4) and not any(r["tool"] == "query_standards" for r in trace):
-        return {"thought": "Check target latency and F1 benchmark criteria.", "tool": "query_standards", "args": {"query_text": "latency_ms and f1_score threshold"}}
 
-    qualified = [r["paper_id"] for r in records if r.get("latency_ms", 999) <= 50.0 and r.get("f1_score", 0) >= 0.85]
+    if step <= (2 if warm else 4) and not any(r["tool"] == "query_standards" for r in trace):
+        return {
+            "thought": "Retrieve benchmark latency and F1 standards via RAG.",
+            "tool": "query_standards",
+            "args": {"query_text": "latency_ms f1_score production paper_id threshold", "top_k": 4},
+        }
+
+    standards_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "query_standards" and r["observation"].get("ok")), {})
+    if not any(r["tool"] == "find_pareto_frontier" for r in trace) and records:
+        return {
+            "thought": "Compute latency-vs-F1 Pareto frontier for non-dominated studies.",
+            "tool": "find_pareto_frontier",
+            "args": {"records": records},
+        }
+
+    pareto_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "find_pareto_frontier" and r["observation"].get("ok")), {})
+    pareto_ids = [p["paper_id"] for p in pareto_obs.get("frontier", []) if "paper_id" in p]
+    hits = standards_obs.get("hits", [])
+    latency_limit, f1_limit, sources = _extract_thresholds(hits)
+    qualified = [
+        r["paper_id"]
+        for r in records
+        if r.get("latency_ms", 999) <= latency_limit and r.get("f1_score", 0) >= f1_limit
+    ]
+    sources_text = ", ".join(sources) if sources else "default"
+    pareto_text = ", ".join(pareto_ids) if pareto_ids else "None"
     report = (
         "# ECE Literature Benchmark Synthesis\n\n"
+        f"- **Criteria Applied**: `latency_ms <= {latency_limit}`, `f1_score >= {f1_limit}` (sources: {sources_text})\n"
         f"- **Papers Evaluated**: {len(records)}\n"
         f"- **Quarantined Corrupt Entries**: {len(quarantined)}\n"
+        f"- **Pareto-Optimal Frontier**: {pareto_text}\n"
         f"- **Production-Ready Studies**: {', '.join(qualified) if qualified else 'None'}\n"
     )
-    return {"thought": "Generate cited literature synthesis report.", "tool": "write_report", "args": {"filepath": "out/research_report.md", "content": report}}
+    return {"thought": "Generate RAG-grounded literature synthesis report.", "tool": "write_report", "args": {"filepath": "out/research_report.md", "content": report}}
 
 
 def run_agent(
@@ -152,8 +207,17 @@ def run_agent(
 
     trace_path = workdir / "trace.jsonl"
     trace_path.write_text("\n".join(json.dumps(r) for r in trace) + "\n", encoding="utf-8")
-    lesson = f"Inspect '{papers_rel}' in data/ directly before applying edge F1/latency benchmarks."
-    mem.store_aar(goal, lesson, len(trace))
+    paper_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "read_papers" and r["observation"].get("ok")), {})
+    standards_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "query_standards" and r["observation"].get("ok")), {})
+    standards_used = [str(h.get("source")) for h in standards_obs.get("hits", []) if h.get("source")]
+    lesson = f"Inspect '{papers_rel}' in data/ directly, query RAG standards, and apply edge F1/latency benchmarks."
+    mem.store_aar(
+        goal,
+        lesson,
+        len(trace),
+        quarantined_count=len(paper_obs.get("quarantined", [])),
+        standards_used=standards_used,
+    )
     return {"goal": goal, "steps": len(trace), "recalled": len(precedents), "trace_path": str(trace_path)}
 
 
